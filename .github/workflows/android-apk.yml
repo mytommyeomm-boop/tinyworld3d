@@ -1,0 +1,185 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Also build a signed release APK (needs the keystore secrets)"
+        type: boolean
+        default: false
+
+env:
+  GODOT_VERSION: "4.7.2"      # change here if this exact version is unavailable
+  GODOT_RELEASE: "stable"
+  PACKAGE_NAME: "com.tinyworld.sandbox3d"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Static lint (no engine needed)
+        run: python3 tests/static_lint.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "build-tools;35.0.1" "build-tools;34.0.0" \
+            "platforms;android-35" "platforms;android-34" "cmdline-tools;latest" \
+            "cmake;3.10.2.4988404" "ndk;28.1.13356709"
+
+      - name: Cache Godot download
+        uses: actions/cache@v4
+        with:
+          path: ~/godot-dist
+          key: godot-${{ env.GODOT_VERSION }}-${{ env.GODOT_RELEASE }}
+
+      - name: Install Godot and export templates
+        run: |
+          set -euo pipefail
+          V="${GODOT_VERSION}-${GODOT_RELEASE}"
+          BASE="https://github.com/godotengine/godot/releases/download/${V}"
+          mkdir -p "$HOME/godot-dist" && cd "$HOME/godot-dist"
+          if [ ! -f godot ]; then
+            curl -fsSL -o godot.zip "$BASE/Godot_v${V}_linux.x86_64.zip"
+            unzip -oq godot.zip
+            mv "Godot_v${V}_linux.x86_64" godot
+            chmod +x godot
+          fi
+          if [ ! -d templates ]; then
+            curl -fsSL -o tpl.tpz "$BASE/Godot_v${V}_export_templates.tpz"
+            unzip -oq tpl.tpz
+          fi
+          TPL="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}"
+          mkdir -p "$TPL" && cp -r templates/* "$TPL/"
+          sudo ln -sf "$HOME/godot-dist/godot" /usr/local/bin/godot
+          godot --version
+
+      - name: Configure Godot editor settings + debug keystore
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot" "$RUNNER_TEMP/ks"
+          keytool -genkeypair -v -keystore "$RUNNER_TEMP/ks/debug.keystore" -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" > /dev/null
+          for v in 4 4.4 4.5 4.6 4.7 4.8; do
+            cat > "$HOME/.config/godot/editor_settings-$v.tres" <<EOT
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_SDK_ROOT"
+          export/android/debug_keystore = "$RUNNER_TEMP/ks/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOT
+          done
+
+      - name: Check preset/package consistency
+        run: |
+          grep -q "package/unique_name=\"${PACKAGE_NAME}\"" export_presets.cfg
+          grep -q 'name="Android Debug"' export_presets.cfg
+
+      - name: Import project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p QA/logs QA/results build
+          # pipefail makes this step fail immediately if Godot exits non-zero.
+          godot --headless --path . --import 2>&1 | tee QA/logs/import.log
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load|Compile Error" QA/logs/import.log; then
+            echo "::error::Project import reported script/resource errors"
+            exit 1
+          fi
+
+      - name: Run automated QA tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A non-zero exit from the test runner (any failed test, crash, or timeout) fails this
+          # step, and the later export step is skipped because it has no `if: always()`.
+          godot --headless --path . -s res://tests/run_tests.gd 2>&1 | tee QA/logs/tests.log
+          if grep -E "SCRIPT ERROR|Parse Error" QA/logs/tests.log; then
+            echo "::error::Script errors during tests"
+            exit 1
+          fi
+          test -s QA/results/test_results.json
+
+      - name: Summarize QA results
+        if: always()
+        shell: bash
+        run: |
+          if [ -f QA/results/test_results.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("QA/results/test_results.json"))
+          print(f"## QA: {d['total'] - d['failed']}/{d['total']} passed, {d['failed']} failed\n")
+          for r in d["results"]:
+              if not r["passed"]:
+                  print(f"- FAIL: {r['test']} {r['detail']}")
+          PY
+          else
+            echo "## QA: no test_results.json produced (runner crashed or never started)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Export debug APK
+        env:
+          GODOT_ANDROID_KEYSTORE_DEBUG_PATH: ${{ runner.temp }}/ks/debug.keystore
+          GODOT_ANDROID_KEYSTORE_DEBUG_USER: androiddebugkey
+          GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          godot --headless --path . --export-debug "Android Debug" build/tinyworld-debug.apk 2>&1 | tee QA/logs/export_debug.log
+          test -s build/tinyworld-debug.apk
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyworld-debug-apk
+          path: build/tinyworld-debug.apk
+          if-no-files-found: error
+
+      - name: Export signed release APK (optional)
+        if: ${{ inputs.release == true }}
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_USER: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
+          GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$KS_B64" || { echo "::error::Missing secret ANDROID_KEYSTORE_BASE64"; exit 1; }
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$RUNNER_TEMP/release.keystore"
+          godot --headless --path . --export-release "Android Release" build/tinyworld-release.apk 2>&1 | tee QA/logs/export_release.log
+          test -s build/tinyworld-release.apk
+          rm -f "$RUNNER_TEMP/release.keystore"
+
+      - name: Upload release APK
+        if: ${{ inputs.release == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyworld-release-apk
+          path: build/tinyworld-release.apk
+          if-no-files-found: error
+
+      - name: Upload logs and test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-and-qa-results
+          path: |
+            QA/logs/
+            QA/results/
+          if-no-files-found: ignore
